@@ -49,6 +49,17 @@ ENABLE_VISION = os.environ.get("ENABLE_VISION", "1") == "1"
 ENABLE_GATEKEEPER = os.environ.get("ENABLE_GATEKEEPER", "1") == "1"
 ENABLE_ADAPTIVE_EFFORT = os.environ.get("ENABLE_ADAPTIVE_EFFORT", "1") == "1"
 MAX_IMAGES_IN_CONTEXT = int(os.environ.get("MAX_IMAGES_IN_CONTEXT", "2"))
+MAX_VISION_PER_TURN = int(os.environ.get("MAX_VISION_PER_TURN", "2"))
+MAX_VISION_PER_TASK = int(os.environ.get("MAX_VISION_PER_TASK", "16"))
+VISION_MODEL_PATTERNS = ("gemini", "claude", "gemma-4", "llama-4", "gpt-4", "gpt-5", "gpt-6")
+
+
+def model_supports_vision(model_name: str) -> bool:
+  low = (model_name or "").lower()
+  return any(p in low for p in VISION_MODEL_PATTERNS)
+
+
+USE_VISION = ENABLE_VISION and model_supports_vision(MODEL)
 # The model's highest reasoning level: max for Claude, GLM, GPT-6 and
 # DeepSeek-V4, high for the others (Gemini refuses max). REASONING_EFFORT
 # overrides it.
@@ -863,7 +874,7 @@ class Agent:
     self.tools = list(TOOLS)
     if ENABLE_INDEXER:
       self.tools += INDEX_TOOLS
-    if ENABLE_VISION:
+    if USE_VISION:
       self.tools += VISION_TOOLS
     self.mcp: dict[str, tuple[MCPServer, dict[str, Any]]] = {}
     self.messages: list[dict[str, Any]] = []
@@ -885,6 +896,8 @@ class Agent:
     self._turn = 0
     self._base_effort = EFFORT
     self._last_tool_names: list[str] = []
+    self._vision_calls_task = 0
+    self._vision_calls_turn = 0
 
   async def run(self) -> str:
     """Runs the agent tool-calling loop until the task is complete.
@@ -903,10 +916,16 @@ class Agent:
     extra_tools_desc = ""
     if ENABLE_INDEXER:
       extra_tools_desc += " Search large PDFs with `search_pdf`."
-    if ENABLE_VISION:
+    if USE_VISION:
       extra_tools_desc += (
           " Inspect drawings and PDF pages visually with `view_sheet` and"
-          " `zoom_region`."
+          f" `zoom_region` (budget: max {MAX_VISION_PER_TURN} per turn,"
+          f" {MAX_VISION_PER_TASK} per task — be targeted!)."
+      )
+    else:
+      extra_tools_desc += (
+          " This model runs in text-only mode: extract drawing/PDF text,"
+          " tables, DXF entities, and IFC geometry via Python in `bash`."
       )
     left = self.session.time_left()
     self.finish_margin = (
@@ -987,6 +1006,9 @@ class Agent:
         continue
       nudges, head = 0, ""
       self._last_tool_names = []
+      self._vision_calls_turn = 0
+      if self.loop_guard is not None:
+        self.loop_guard.start_turn()
       for call, args in zip(reply.calls.values(), arguments):
         cname = call["name"]
         self._last_tool_names.append(cname)
@@ -1003,6 +1025,20 @@ class Agent:
         self.messages.append(
             {"role": "tool", "tool_call_id": call["id"], "content": result}
         )
+      if self.loop_guard is not None and self.loop_guard.should_trip_breaker():
+        await self.session.log(
+            f"loop_guard CIRCUIT BREAKER tripped (in_turn={self.loop_guard.blocked_in_turn}, consec={self.loop_guard.consecutive_blocked})"
+        )
+        self.loop_guard.reset_breaker()
+        self.messages.append({
+            "role": "user",
+            "content": (
+                "[CIRCUIT BREAKER] You repeatedly issued identical blocked tool"
+                " calls. STOP re-reading files or repeating commands. Immediately"
+                " write and execute your Python calculation / deliverable"
+                " generation script now, then verify your outputs."
+            ),
+        })
       if self._pending_images:
         for label, data_url in self._pending_images:
           self.messages.append({
@@ -1681,7 +1717,20 @@ class Agent:
             )
         )
         return self.loop_guard.record_after(name, args, out) if self.loop_guard else out
-      if name == "view_sheet" and ENABLE_VISION:
+      if name == "view_sheet" and USE_VISION:
+        if self._vision_calls_turn >= MAX_VISION_PER_TURN:
+          return (
+              f"[VISION BUDGET] Maximum {MAX_VISION_PER_TURN} visual calls per"
+              " turn. Inspect the attached images first before requesting more."
+          )
+        if self._vision_calls_task >= MAX_VISION_PER_TASK:
+          return (
+              f"[VISION BUDGET] Reached {MAX_VISION_PER_TASK} visual calls for"
+              " this task. Use Python/vector text extraction and finish your"
+              " deliverables now."
+          )
+        self._vision_calls_turn += 1
+        self._vision_calls_task += 1
         abs_p = self.path(str(args.get("path", "")))
         raw = await vision_tools.fetch_bytes_cached(self.session, abs_p)
         data_url, meta = await asyncio.to_thread(
@@ -1694,7 +1743,20 @@ class Agent:
         )
         self._pending_images.append((f"view_sheet {abs_p}", data_url))
         return self.loop_guard.record_after(name, args, meta) if self.loop_guard else meta
-      if name == "zoom_region" and ENABLE_VISION:
+      if name == "zoom_region" and USE_VISION:
+        if self._vision_calls_turn >= MAX_VISION_PER_TURN:
+          return (
+              f"[VISION BUDGET] Maximum {MAX_VISION_PER_TURN} visual calls per"
+              " turn. Inspect the attached images first before requesting more."
+          )
+        if self._vision_calls_task >= MAX_VISION_PER_TASK:
+          return (
+              f"[VISION BUDGET] Reached {MAX_VISION_PER_TASK} visual calls for"
+              " this task. Use Python/vector text extraction and finish your"
+              " deliverables now."
+          )
+        self._vision_calls_turn += 1
+        self._vision_calls_task += 1
         abs_p = self.path(str(args.get("path", "")))
         raw = await vision_tools.fetch_bytes_cached(self.session, abs_p)
         data_url, meta = await asyncio.to_thread(

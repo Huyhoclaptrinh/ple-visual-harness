@@ -81,6 +81,18 @@ class LoopDetector:
     self.consecutive_dups: int = 0
     self.total_blocked: int = 0
     self.consecutive_errors: int = 0
+    self.blocked_in_turn: int = 0
+    self.consecutive_blocked: int = 0
+
+  def start_turn(self) -> None:
+    self.blocked_in_turn = 0
+
+  def should_trip_breaker(self) -> bool:
+    return self.blocked_in_turn >= 3 or self.consecutive_blocked >= 4
+
+  def reset_breaker(self) -> None:
+    self.blocked_in_turn = 0
+    self.consecutive_blocked = 0
 
   @staticmethod
   def signature(name: str, args: dict[str, Any]) -> str:
@@ -88,7 +100,6 @@ class LoopDetector:
 
   def check_before(self, name: str, args: dict[str, Any]) -> str | None:
     """Returns a blocking message if this call is a duplicate loop, else None."""
-    # Allow re-viewing a sheet/zoom only if exact same call hasn't spammed
     sig = self.signature(name, args)
     if sig in self.seen:
       count, cached = self.seen[sig]
@@ -99,9 +110,10 @@ class LoopDetector:
       else:
         self.consecutive_dups = 1
       self.last_sig = sig
-      # Allow write_file/edit_file only if file changed in between; block identical read/bash loops
       if name in ("bash", "read_file", "search_pdf", "view_sheet", "zoom_region", "mcp_find"):
         self.total_blocked += 1
+        self.blocked_in_turn += 1
+        self.consecutive_blocked += 1
         snippet = cached[:600].replace("\n", "\n  ")
         if new_count >= 3 or self.consecutive_dups >= 2:
           return (
@@ -119,6 +131,7 @@ class LoopDetector:
         )
     else:
       self.consecutive_dups = 0
+      self.consecutive_blocked = 0
       self.last_sig = sig
     return None
 
@@ -201,12 +214,44 @@ if not candidates:
                     if os.path.isfile(fp) and fn.endswith((".zip", ".ifc", ".py", ".xlsx", ".docx", ".pdf")):
                         existing_candidates.append(fp)
 
+def validate_ifc_step_pure(path):
+    # Pure-Python IFC STEP structural check when ifcopenshell is absent.
+    errs = []
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            txt = f.read(12_000_000)
+    except Exception as exc:
+        return [f"IFC read failed for {path}: {exc}"]
+    up = txt.upper()
+    if not txt.lstrip().startswith("ISO-10303-21;"):
+        errs.append(f"IFC missing ISO-10303-21; header in {path}")
+    if "END-ISO-10303-21;" not in up:
+        errs.append(f"IFC missing END-ISO-10303-21; trailer in {path}")
+    for ent in ("IFCPROJECT", "IFCSITE", "IFCBUILDING"):
+        if f"{ent}(" not in up.replace(" ", ""):
+            errs.append(f"IFC missing required entity {ent} in {path}")
+    solids = ("IFCEXTRUDEDAREASOLID(", "IFCFACETEDBREP(", "IFCTRIANGULATEDFACESET(", "IFCPOLYGONALFACESET(", "IFCSWEPTAREASOLID(")
+    if "IFCSHAPEREPRESENTATION(" not in up.replace(" ", "") or not any(s in up.replace(" ", "") for s in solids):
+        errs.append(f"IFC has no 3D Body Representation (missing IfcShapeRepresentation / solid geometry) in {path}")
+    bad_parens = 0
+    first_bad = ""
+    for line in txt.splitlines():
+        s = line.strip()
+        if s.startswith("#") and "=" in s and s.endswith(";"):
+            if s.count("(") != s.count(")"):
+                bad_parens += 1
+                if not first_bad:
+                    first_bad = s[:100]
+    if bad_parens:
+        errs.append(f"IFC STEP syntax error: {bad_parens} line(s) with unbalanced parentheses in {path} (first: {first_bad})")
+    return errs
+
 def validate_ifc(path):
     try:
         import ifcopenshell
         import ifcopenshell.validate
     except Exception:
-        return []
+        return validate_ifc_step_pure(path)
     errs = []
     try:
         model = ifcopenshell.open(path)
@@ -228,6 +273,30 @@ def validate_ifc(path):
                 errs.append(f"IFC missing required entity {ent} in {path}")
         except Exception:
             pass
+    # Geometry body sanity check: site massing models need Representation on buildings;
+    # MEP/routing models need flow/pipe/cable segments with geometry.
+    try:
+        mep_ents = (
+            len(model.by_type("IfcFlowSegment"))
+            + len(model.by_type("IfcDistributionElement"))
+            + len(model.by_type("IfcCableCarrierSegment"))
+            + len(model.by_type("IfcPipeSegment"))
+        )
+        buildings = list(model.by_type("IfcBuilding"))
+        if mep_ents == 0 and buildings:
+            missing_body = [
+                getattr(b, "Name", None) or getattr(b, "GlobalId", "?")
+                for b in buildings
+                if getattr(b, "Representation", None) is None
+            ]
+            if missing_body:
+                errs.append(
+                    f"IFC has no 3D Body Representation (Representation is NULL) on IfcBuilding(s): {', '.join(str(x) for x in missing_body[:6])}"
+                )
+        if len(model.by_type("IfcShapeRepresentation")) == 0:
+            errs.append(f"IFC contains 0 IfcShapeRepresentation entities (no 3D geometry) in {path}")
+    except Exception:
+        pass
     return errs
 
 def validate_zip(path):

@@ -157,8 +157,9 @@ Engineering workflow (follow strictly):
 4. Work in small, verified steps. Compute ALL engineering numbers with Python code rather than by hand, and explicitly check units.
 5. Hard constraints (safety, code compliance, IFC4 EXPRESS schema validity, required entities, deliverable filenames/paths) act as a binary gate: breaking ANY hard constraint caps your score at 0.4 or 0.0. Verify EVERY deliverable with code before finishing.
 6. Produce binary/office formats (docx, xlsx, pdf, ifc, zip) with Python code and reopen them to verify they are complete, valid, and non-empty.
-7. NEVER stop with a planning message like "I will now proceed..." without calling a tool. Finalize (answer without tool calls) ONLY after every required deliverable exists and passes verification.
-8. You have about {minutes} minutes in total; the time left is shown after the results of your tools.
+7. For 3D BIM/MEP routing models, ALWAYS write and run a pairwise 3D bounding-box / clearance clash-detection check in Python across all routed segments, structural elements, equipment, and clearances, and resolve EVERY clash to 0 before finalizing.
+8. NEVER stop with a planning message like "I will now proceed..." without calling a tool. Finalize (answer without tool calls) ONLY after every required deliverable exists and passes verification.
+9. You have about {minutes} minutes in total; the time left is shown after the results of your tools.
 
 When all work is complete and verified, answer without calling a tool: a concise summary of every delivered file path and key engineering results. That answer is graded together with your files."""
 

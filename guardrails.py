@@ -41,7 +41,9 @@ REL_DELIV_RE = re.compile(
     re.I,
 )
 UNFINISHED_RE = re.compile(
-    r"\b(i will now proceed|my next steps? will be|next,? i will|i plan to|i still need to|todo:|let me now)\b",
+    r"\b(let me (?:first|now|begin|start|write|build|check|explore)"
+    r"|i(?:'ll| will) (?:now |first )?(?:implement|build|write|create|generate|proceed|start)"
+    r"|my next steps? will be|next,? i will|i plan to|i still need to|todo:)\b",
     re.I,
 )
 
@@ -200,19 +202,19 @@ for raw_p in candidates:
             else:
                 issues.append(f"MISSING deliverable matching: {raw_p}")
 
-# If prompt didn't spell out exact paths, scan output/ or submission/ under workdir
-if not candidates:
-    for root in (workdir, "/filesystem", "/app/files"):
-        if not os.path.isdir(root):
-            continue
-        for cur, dirs, fnames in os.walk(root):
-            dirs[:] = [d for d in dirs if d not in (".git", "__pycache__", "node_modules")]
-            low = cur.lower()
-            if "/output" in low or "/submission" in low:
-                for fn in fnames:
-                    fp = os.path.join(cur, fn)
-                    if os.path.isfile(fp) and fn.endswith((".zip", ".ifc", ".py", ".xlsx", ".docx", ".pdf")):
-                        existing_candidates.append(fp)
+# Also always scan output/ and submission/ dirs under workdir/roots so pre-seeded
+# skeleton files (e.g. submission/model.ifc) are validated even when expected paths match.
+for root in (workdir, "/filesystem", "/app/files"):
+    if not os.path.isdir(root):
+        continue
+    for cur, dirs, fnames in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in (".git", "__pycache__", "node_modules")]
+        low = cur.lower()
+        if "/output" in low or "/submission" in low:
+            for fn in fnames:
+                fp = os.path.join(cur, fn)
+                if os.path.isfile(fp) and fn.endswith((".zip", ".ifc", ".py", ".xlsx", ".docx", ".pdf")):
+                    existing_candidates.append(fp)
 
 def validate_ifc_step_pure(path):
     # Pure-Python IFC STEP structural check when ifcopenshell is absent.

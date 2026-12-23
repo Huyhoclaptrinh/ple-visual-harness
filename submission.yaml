@@ -13,8 +13,7 @@
 # limitations under the License.
 
 name: ple-visual-harness
-# Local dev model (Google AI Studio). Switch to a Google-sponsored model (e.g. google-cloud/gemini-3.8-flash or google-cloud/gemini-4-neon) before final Kaggle submission.
-model_api: gemini/gemini-3-flash-preview
+model_api: google-cloud/gemini-3.8-flash
 install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt

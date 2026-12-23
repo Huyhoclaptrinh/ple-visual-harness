@@ -39,8 +39,16 @@ from typing import Any
 
 import openai
 import taskbridge
+import guardrails
+import indexer
+import vision_tools
 
 MODEL = os.environ.get("MODEL_NAME", "")
+ENABLE_INDEXER = os.environ.get("ENABLE_INDEXER", "1") == "1"
+ENABLE_VISION = os.environ.get("ENABLE_VISION", "1") == "1"
+ENABLE_GATEKEEPER = os.environ.get("ENABLE_GATEKEEPER", "1") == "1"
+ENABLE_ADAPTIVE_EFFORT = os.environ.get("ENABLE_ADAPTIVE_EFFORT", "1") == "1"
+MAX_IMAGES_IN_CONTEXT = int(os.environ.get("MAX_IMAGES_IN_CONTEXT", "2"))
 # The model's highest reasoning level: max for Claude, GLM, GPT-6 and
 # DeepSeek-V4, high for the others (Gemini refuses max). REASONING_EFFORT
 # overrides it.
@@ -129,22 +137,19 @@ client = openai.AsyncOpenAI(
     timeout=900,
 )
 
-SYSTEM = """You are an expert engineer working on a task in a Linux container. Your tools act inside it: bash (it \
-starts in {workdir}), read_file, write_file and edit_file. The container has no internet access.{mcp}
+SYSTEM = """You are a licensed principal engineer working on a real-world engineering task in a Linux container. Your tools act inside it: bash (it starts in {workdir}), read_file, write_file and edit_file.{extra_tools} The container has no internet access.{mcp}
 
-How to work:
-- Read the whole task, then look at the files you were given before choosing an approach.
-- Work in small, verified steps. Compute numbers with code rather than by hand, and check units.
-- When the task says how the result is checked (a time limit, a format, a test), check it that way yourself.
-- Write each deliverable exactly where, under the name and in the format the task asks for. Write it early, then \
-improve it.
-- Produce office and binary formats (docx, xlsx, pdf, ...) with code, such as python3 and the libraries in the \
-container, so they are real files of that format.
-- Before you finish, open every deliverable again and check that it is complete and readable.
-- You have about {minutes} minutes in total; the time left is shown after the results of your tools.
+Engineering workflow (follow strictly):
+1. Check the Zero-Token Project Index first (if provided below). Respect Revision Hygiene: NEVER use SUPERSEDED, archived, or older-revision files as governing criteria when a newer revision exists.
+2. For large PDF standards/specs (>15 pages), use `search_pdf` to locate exact clauses and pages instead of dumping entire PDFs into context.
+3. For raster drawings (.png/.jpg/.webp) and graphical PDF sheets, NEVER guess or claim you cannot see them. Call `view_sheet` to inspect the sheet with a coordinate grid (A1..D4), then call `zoom_region` at high DPI on legends, callouts, dimensions, symbols, and congested areas to verify every detail accurately.
+4. Work in small, verified steps. Compute ALL engineering numbers with Python code rather than by hand, and explicitly check units.
+5. Hard constraints (safety, code compliance, IFC4 EXPRESS schema validity, required entities, deliverable filenames/paths) act as a binary gate: breaking ANY hard constraint caps your score at 0.4 or 0.0. Verify EVERY deliverable with code before finishing.
+6. Produce binary/office formats (docx, xlsx, pdf, ifc, zip) with Python code and reopen them to verify they are complete, valid, and non-empty.
+7. NEVER stop with a planning message like "I will now proceed..." without calling a tool. Finalize (answer without tool calls) ONLY after every required deliverable exists and passes verification.
+8. You have about {minutes} minutes in total; the time left is shown after the results of your tools.
 
-When the work is done, answer without calling a tool: a short summary of what you delivered (the path of each file) \
-and the key results. That answer is graded together with your files."""
+When all work is complete and verified, answer without calling a tool: a concise summary of every delivered file path and key engineering results. That answer is graded together with your files."""
 
 MCP_DIRECT = """
 
@@ -234,6 +239,55 @@ TOOLS = [
         old_text={"type": "string"},
         new_text={"type": "string"},
         replace_all={"type": "boolean"},
+    ),
+]
+INDEX_TOOLS = [
+    tool(
+        "search_pdf",
+        "Search a PDF file (including 200+ page standards/specs) for keywords"
+        " or clauses and return exact page numbers and context snippets.",
+        ["path", "query"],
+        path={"type": "string"},
+        query={"type": "string"},
+        max_hits={"type": "integer"},
+    ),
+]
+VISION_TOOLS = [
+    tool(
+        "view_sheet",
+        "Render a drawing image (.png/.jpg/.webp) or a PDF page with a labeled"
+        " coordinate grid overlay (A1..D4 by default) so you can see the layout"
+        " and pick cells to zoom into.",
+        ["path"],
+        path={"type": "string"},
+        page={"type": "integer", "description": "1-indexed PDF page number."},
+        grid={
+            "type": "string",
+            "description": "Grid layout like '4x4' or '6x4' (default '4x4').",
+        },
+        dpi={"type": "integer", "description": "PDF render DPI (default 150)."},
+    ),
+    tool(
+        "zoom_region",
+        "High-resolution crop of a specific grid cell (e.g. 'B2' or range"
+        " 'B2:C3') or normalized box [x1,y1,x2,y2] on a drawing image or PDF"
+        " page. Also returns vector text inside the crop for PDFs.",
+        ["path"],
+        path={"type": "string"},
+        page={"type": "integer", "description": "1-indexed PDF page number."},
+        grid_cell={
+            "type": "string",
+            "description": "Cell or range from view_sheet, e.g. 'B2' or 'B2:C3'.",
+        },
+        grid={
+            "type": "string",
+            "description": "Grid layout matching view_sheet (default '4x4').",
+        },
+        x1={"type": "number"},
+        y1={"type": "number"},
+        x2={"type": "number"},
+        y2={"type": "number"},
+        dpi={"type": "integer", "description": "PDF crop DPI (default 300)."},
     ),
 ]
 MCP_TOOLS = [
@@ -482,6 +536,10 @@ def marked(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
               "cache_control": {"type": "ephemeral"},
           }],
       }
+    elif isinstance(content, list) and content:
+      parts = list(content)
+      parts[-1] = {**parts[-1], "cache_control": {"type": "ephemeral"}}
+      out[i] = {**m, "content": parts}
     else:
       out[i] = {**m, "cache_control": {"type": "ephemeral"}}
   return out
@@ -803,22 +861,30 @@ class Agent:
   def __init__(self, session: taskbridge.Session):
     self.session = session
     self.tools = list(TOOLS)
+    if ENABLE_INDEXER:
+      self.tools += INDEX_TOOLS
+    if ENABLE_VISION:
+      self.tools += VISION_TOOLS
     self.mcp: dict[str, tuple[MCPServer, dict[str, Any]]] = {}
     self.messages: list[dict[str, Any]] = []
     self.prompt_tokens = 0
-    # Each call asks for output_limit(): output_ceiling (MAX_OUTPUT_TOKENS,
-    # lowered by shrink_output when the endpoint refuses that many), or less
-    # when the context window has less room beside the prompt.
     self.output_ceiling = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
-    self.context_window: int | None = None  # learned from a context-full error
-    self.max_output = self.output_ceiling  # the limit the last call asked for
-    # max_tokens once an endpoint refuses this one
+    self.context_window: int | None = None
+    self.max_output = self.output_ceiling
     self.token_limit = "max_completion_tokens"
-    # empty once an endpoint refuses it
     self.effort = {"reasoning_effort": EFFORT}
-    # whether calls go to the Responses API rather than Chat Completions
     self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
     self.finish_margin = FINISH_MARGIN_SEC
+    self.loop_guard = guardrails.LoopDetector() if ENABLE_GATEKEEPER else None
+    self.gatekeeper = (
+        guardrails.DeliverableGatekeeper(session.instruction)
+        if ENABLE_GATEKEEPER
+        else None
+    )
+    self._pending_images: list[tuple[str, str]] = []
+    self._turn = 0
+    self._base_effort = EFFORT
+    self._last_tool_names: list[str] = []
 
   async def run(self) -> str:
     """Runs the agent tool-calling loop until the task is complete.
@@ -827,28 +893,46 @@ class Agent:
       The final summary message produced by the agent.
     """
     mcp = await self.connect_mcp()
+    project_index = ""
+    if ENABLE_INDEXER:
+      project_index = await indexer.build_project_index(self.session)
+      if project_index:
+        await self.session.log(
+            f"indexer: injected {len(project_index)} chars"
+        )
+    extra_tools_desc = ""
+    if ENABLE_INDEXER:
+      extra_tools_desc += " Search large PDFs with `search_pdf`."
+    if ENABLE_VISION:
+      extra_tools_desc += (
+          " Inspect drawings and PDF pages visually with `view_sheet` and"
+          " `zoom_region`."
+      )
     left = self.session.time_left()
-    # time kept for the final summary: FINISH_MARGIN_SEC, or a quarter of a
-    # short task's time
     self.finish_margin = (
         FINISH_MARGIN_SEC
         if left is None
         else min(FINISH_MARGIN_SEC, max(left, 0) / 4)
     )
+    user_prompt = self.session.instruction
+    if project_index:
+      user_prompt += "\n\n---\n" + project_index
     self.messages = [
         {
             "role": "system",
             "content": SYSTEM.format(
                 workdir=self.session.workdir,
+                extra_tools=extra_tools_desc,
                 mcp=mcp,
                 minutes=int(left / 60) if left else "unlimited",
             ),
         },
-        {"role": "user", "content": self.session.instruction},
+        {"role": "user", "content": user_prompt},
     ]
-    # head: the text of an answer cut off at the output limit
     nudges, head = 0, ""
     while True:
+      self._turn += 1
+      self._update_effort_for_turn()
       left = self.session.time_left()
       if left is not None and left < self.finish_margin:
         return await self.finish("Time is almost up.")
@@ -858,22 +942,16 @@ class Agent:
         return await self.finish(
             "Time is almost up, and the model is not answering."
         )
-      # what it streamed is the answer if the summary call fails too
       except CutOff:
         return await self.finish("Time is almost up.")
       arguments = [parse_arguments(call) for call in reply.calls.values()]
       if reply.text or reply.calls:
-        # A turn with neither (its output went to hidden reasoning, or a content
-        # filter stopped it) is not sent back: endpoints refuse an assistant
-        # message with null content and no tool calls.
         self.messages.append(reply.message())
       text = visible(head + reply.text)
       if text:
         self.session.final_message = text
       if not reply.calls:
         if visible(reply.text) and reply.finish == "length":
-          # cut off at the output limit: ask for the rest, and reset the
-          # empty-turn count
           nudges, head = 0, head + reply.text
           self.messages.append({
               "role": "user",
@@ -885,8 +963,20 @@ class Agent:
           })
           continue
         if visible(reply.text) or nudges >= 2:
+          if (
+              self.gatekeeper is not None
+              and visible(reply.text)
+              and (left is None or left > self.finish_margin + 90)
+          ):
+            feedback = await self.gatekeeper.verify_before_done(
+                self.session, text
+            )
+            if feedback:
+              nudges, head = 0, ""
+              self.messages.append({"role": "user", "content": feedback})
+              continue
           return text or self.session.final_message
-        nudges += 1  # only consecutive empty turns end the run
+        nudges += 1
         self.messages.append({
             "role": "user",
             "content": (
@@ -896,9 +986,12 @@ class Agent:
         })
         continue
       nudges, head = 0, ""
+      self._last_tool_names = []
       for call, args in zip(reply.calls.values(), arguments):
+        cname = call["name"]
+        self._last_tool_names.append(cname)
         result = (
-            await self.run_tool(call["name"], args)
+            await self.run_tool(cname, args)
             if isinstance(args, dict)
             else args
         )
@@ -910,9 +1003,25 @@ class Agent:
         self.messages.append(
             {"role": "tool", "tool_call_id": call["id"], "content": result}
         )
+      if self._pending_images:
+        for label, data_url in self._pending_images:
+          self.messages.append({
+              "role": "user",
+              "content": [
+                  {"type": "text", "text": f"[Attached visual inspection: {label}]"},
+                  {"type": "image_url", "image_url": {"url": data_url}},
+              ],
+          })
+        self._pending_images.clear()
+        self.prune_old_images()
       left = self.session.time_left()
       if left is not None:
-        self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
+        self.messages[-1]["content"] = (
+            self.messages[-1]["content"] + f"\n[{int(left // 60)} minutes left]"
+            if isinstance(self.messages[-1]["content"], str)
+            else self.messages[-1]["content"]
+            + [{"type": "text", "text": f"[{int(left // 60)} minutes left]"}]
+        )
       if self.prompt_tokens > self.compact_at():
         await self.compact()
 
@@ -1292,22 +1401,57 @@ class Agent:
         min(COMPACT_AT_TOKENS, self.context_window - room - CONTEXT_MARGIN),
     )
 
-  def estimate_prompt_tokens(self) -> int:
-    """Estimates prompt token count at four JSON characters per token.
-
-    Skips `output_items`, which repeat a Responses API turn's text and calls
-    plus encrypted reasoning whose length does not track its token count.
-
-    Returns:
-      Estimated number of tokens in `self.messages`.
-    """
-    return (
-        sum(
-            len(json.dumps({k: v for k, v in m.items() if k != "output_items"}))
-            for m in self.messages
-        )
-        // 4
+  def _update_effort_for_turn(self) -> None:
+    """Layer D: lowers reasoning effort on early pure-lookup turns."""
+    if not ENABLE_ADAPTIVE_EFFORT or not self.effort:
+      return
+    lookup_only = bool(self._last_tool_names) and all(
+        n in ("read_file", "search_pdf", "view_sheet", "mcp_find")
+        for n in self._last_tool_names
     )
+    if self._turn <= 3 or (
+        lookup_only and (self.gatekeeper is None or self.gatekeeper.bounces == 0)
+    ):
+      target = "medium" if self._base_effort in ("high", "xhigh", "max") else self._base_effort
+    else:
+      target = self._base_effort
+    self.effort = {"reasoning_effort": target}
+
+  def prune_old_images(self) -> None:
+    """Keeps only the most recent MAX_IMAGES_IN_CONTEXT image attachments."""
+    img_idxs = []
+    for i, m in enumerate(self.messages):
+      if m.get("role") == "user" and isinstance(m.get("content"), list):
+        if any(p.get("type") == "image_url" for p in m["content"] if isinstance(p, dict)):
+          img_idxs.append(i)
+    for i in img_idxs[: max(0, len(img_idxs) - MAX_IMAGES_IN_CONTEXT)]:
+      labels = [
+          p.get("text", "")
+          for p in self.messages[i]["content"]
+          if isinstance(p, dict) and p.get("type") == "text"
+      ]
+      lbl = " ".join(labels)[:180] or "prior drawing view"
+      self.messages[i]["content"] = (
+          f"{lbl} [image pruned to save tokens — call view_sheet/zoom_region again if needed]"
+      )
+
+  def estimate_prompt_tokens(self) -> int:
+    """Estimates prompt token count at four JSON characters per token, treating each image as ~1200 tokens."""
+    total_chars = 0
+    image_tokens = 0
+    for m in self.messages:
+      c = m.get("content")
+      if isinstance(c, list):
+        for p in c:
+          if isinstance(p, dict) and p.get("type") == "image_url":
+            image_tokens += 1200
+          else:
+            total_chars += len(json.dumps(p))
+      else:
+        total_chars += len(
+            json.dumps({k: v for k, v in m.items() if k != "output_items"})
+        )
+    return total_chars // 4 + image_tokens
 
   async def stream(
       self,
@@ -1509,6 +1653,11 @@ class Agent:
       The tool output or error string.
     """
     await self.session.log(f"{name} {json.dumps(args)[:400]}")
+    if self.loop_guard is not None:
+      blocked = self.loop_guard.check_before(name, args)
+      if blocked is not None:
+        await self.session.log(f"loop_guard blocked duplicate {name}")
+        return blocked
     try:
       if name == "mcp_call":
         name, args = str(args.get("tool", "")), args.get("arguments") or {}
@@ -1517,20 +1666,66 @@ class Agent:
           return f"error: no tool named {name!r}; use mcp_find"
       if name in self.mcp:
         server, t = self.mcp[name]
-        return clip(await server.call(t["name"], args))
+        out = clip(await server.call(t["name"], args))
+        return self.loop_guard.record_after(name, args, out) if self.loop_guard else out
       if name == "mcp_find":
-        return self.find_mcp(str(args.get("query", "")))
+        out = self.find_mcp(str(args.get("query", "")))
+        return self.loop_guard.record_after(name, args, out) if self.loop_guard else out
+      if name == "search_pdf" and ENABLE_INDEXER:
+        out = clip(
+            await indexer.search_pdf_tool(
+                self.session,
+                self.path(str(args.get("path", ""))),
+                str(args.get("query", "")),
+                int(args.get("max_hits", 10)),
+            )
+        )
+        return self.loop_guard.record_after(name, args, out) if self.loop_guard else out
+      if name == "view_sheet" and ENABLE_VISION:
+        abs_p = self.path(str(args.get("path", "")))
+        raw = await vision_tools.fetch_bytes_cached(self.session, abs_p)
+        data_url, meta = await asyncio.to_thread(
+            vision_tools.render_sheet_sync,
+            raw,
+            abs_p,
+            int(args.get("page", 1)),
+            str(args.get("grid", "4x4")),
+            int(args.get("dpi", 150)),
+        )
+        self._pending_images.append((f"view_sheet {abs_p}", data_url))
+        return self.loop_guard.record_after(name, args, meta) if self.loop_guard else meta
+      if name == "zoom_region" and ENABLE_VISION:
+        abs_p = self.path(str(args.get("path", "")))
+        raw = await vision_tools.fetch_bytes_cached(self.session, abs_p)
+        data_url, meta = await asyncio.to_thread(
+            vision_tools.render_zoom_sync,
+            raw,
+            abs_p,
+            int(args.get("page", 1)),
+            str(args.get("grid_cell", "")),
+            str(args.get("grid", "4x4")),
+            float(args.get("x1", 0.0)),
+            float(args.get("y1", 0.0)),
+            float(args.get("x2", 1.0)),
+            float(args.get("y2", 1.0)),
+            int(args.get("dpi", 300)),
+        )
+        self._pending_images.append(
+            (f"zoom_region {abs_p} {args.get('grid_cell') or ''}", data_url)
+        )
+        return self.loop_guard.record_after(name, args, meta) if self.loop_guard else meta
       handler = {
           "bash": self.bash,
           "read_file": self.read_file,
           "write_file": self.write_file,
           "edit_file": self.edit_file,
       }.get(name)
-      return (
+      out = (
           clip(await handler(**args))
           if handler
           else f"error: there is no tool named {name}"
       )
+      return self.loop_guard.record_after(name, args, out) if self.loop_guard else out
     except taskbridge.TaskError as exc:
       return f"error: {exc}"
     except (
@@ -1539,6 +1734,7 @@ class Agent:
         TypeError,
         ValueError,
         RuntimeError,
+        OSError,
     ) as exc:
       return f"error: {type(exc).__name__}: {exc}"
 

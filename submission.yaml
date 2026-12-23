@@ -20,3 +20,7 @@ install: >-
 serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
   COMPACT_AT_TOKENS: "90000"
+  ENABLE_INDEXER: "1"
+  ENABLE_VISION: "1"
+  ENABLE_GATEKEEPER: "1"
+  ENABLE_ADAPTIVE_EFFORT: "1"

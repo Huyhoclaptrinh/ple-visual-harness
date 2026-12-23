@@ -1,2 +1,4 @@
 openai==3.26.1
 websockets==15.0.1
+pillow>=11.0.0,<13.0.0
+pymupdf>=1.25.0,<1.29.0

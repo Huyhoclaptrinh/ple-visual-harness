@@ -1,0 +1,381 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Layer C: Deterministic Loop Detector & Hard-Constraint Deliverable Gatekeeper.
+
+Two zero-token guardrails addressing the top failure modes seen on PLE:
+1. LoopDetector: stops identical tool-call loops (e.g. calling the exact same
+   command 200+ times) and repeated-failure stagnation.
+2. DeliverableGatekeeper: extracts required output paths generically from the
+   task prompt and validates deliverables (existence, non-empty size, valid ZIP/
+   CSV/XLSX/IFC4 EXPRESS schema, Python syntax + IFC dry-run) before allowing
+   the agent to finish (`done`).
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shlex
+from typing import Any
+
+import taskbridge
+
+ABS_DELIV_RE = re.compile(
+    r"(/(?:filesystem|app|workspace)/[^\s`'\",;()]+(?:\.(?:zip|ifc|py|xlsx|docx|pdf|csv|json|dxf|md)))",
+    re.I,
+)
+REL_DELIV_RE = re.compile(
+    r"(?<![/\w.-])((?:output|submission)/[^\s`'\",;()]+(?:\.(?:zip|ifc|py|xlsx|docx|pdf|csv|json|dxf|md)))",
+    re.I,
+)
+UNFINISHED_RE = re.compile(
+    r"\b(i will now proceed|my next steps? will be|next,? i will|i plan to|i still need to|todo:|let me now)\b",
+    re.I,
+)
+
+
+def extract_expected_deliverables(instruction: str) -> list[str]:
+  """Extracts likely required deliverable paths generically from the prompt."""
+  abs_found: list[str] = []
+  rel_found: list[str] = []
+  seen = set()
+  for m in ABS_DELIV_RE.finditer(instruction or ""):
+    p = m.group(1).rstrip(".:")
+    low = p.lower()
+    if any(
+        seg in low
+        for seg in ("/output/", "/submission/", "submission.zip", "model.ifc", "solution.py")
+    ):
+      if p not in seen:
+        seen.add(p)
+        abs_found.append(p)
+  for m in REL_DELIV_RE.finditer(instruction or ""):
+    p = m.group(1).rstrip(".:")
+    if p in seen:
+      continue
+    if any(ap.endswith("/" + p) for ap in abs_found):
+      continue
+    seen.add(p)
+    rel_found.append(p)
+  return (abs_found + rel_found)[:8]
+
+
+class LoopDetector:
+  """Detects duplicate identical tool calls and consecutive failures."""
+
+  def __init__(self):
+    self.seen: dict[str, tuple[int, str]] = {}
+    self.last_sig: str = ""
+    self.consecutive_dups: int = 0
+    self.total_blocked: int = 0
+    self.consecutive_errors: int = 0
+
+  @staticmethod
+  def signature(name: str, args: dict[str, Any]) -> str:
+    return f"{name}::{json.dumps(args, sort_keys=True, ensure_ascii=False)}"
+
+  def check_before(self, name: str, args: dict[str, Any]) -> str | None:
+    """Returns a blocking message if this call is a duplicate loop, else None."""
+    # Allow re-viewing a sheet/zoom only if exact same call hasn't spammed
+    sig = self.signature(name, args)
+    if sig in self.seen:
+      count, cached = self.seen[sig]
+      new_count = count + 1
+      self.seen[sig] = (new_count, cached)
+      if sig == self.last_sig:
+        self.consecutive_dups += 1
+      else:
+        self.consecutive_dups = 1
+      self.last_sig = sig
+      # Allow write_file/edit_file only if file changed in between; block identical read/bash loops
+      if name in ("bash", "read_file", "search_pdf", "view_sheet", "zoom_region", "mcp_find"):
+        self.total_blocked += 1
+        snippet = cached[:600].replace("\n", "\n  ")
+        if new_count >= 3 or self.consecutive_dups >= 2:
+          return (
+              f"[LOOP GUARD — BLOCKED #{new_count}] You already ran this EXACT"
+              f" `{name}` call {count} time(s). STOP repeating it. Change"
+              " strategy now: write your calculation script, generate the"
+              " required deliverables, or verify your outputs.\n"
+              f"Cached result preview:\n  {snippet}"
+          )
+        return (
+            f"[LOOP GUARD — CACHED #{new_count}] You already ran this exact"
+            f" `{name}` call. Do NOT repeat identical commands — reuse the"
+            " cached result below and move to the next step.\n"
+            f"Cached result preview:\n  {snippet}"
+        )
+    else:
+      self.consecutive_dups = 0
+      self.last_sig = sig
+    return None
+
+  def record_after(self, name: str, args: dict[str, Any], result: str) -> str:
+    sig = self.signature(name, args)
+    self.seen[sig] = (self.seen.get(sig, (0, ""))[0] + 1, result)
+    # Invalidate read_file cache when files are modified
+    if name in ("write_file", "edit_file"):
+      to_drop = [k for k in self.seen if k.startswith("read_file::") or k.startswith("bash::")]
+      for k in to_drop:
+        if args.get("path") and str(args["path"]) in k:
+          self.seen.pop(k, None)
+    if result.startswith("error:") or "exit code 1" in result[:20] or "Traceback" in result[:200]:
+      self.consecutive_errors += 1
+      if self.consecutive_errors >= 3:
+        return (
+            result
+            + "\n[STAGNATION GUARD] You have hit 3+ consecutive tool errors."
+            " Pause, inspect the exact traceback/path, and fix the root cause"
+            " before running again."
+        )
+    else:
+      self.consecutive_errors = 0
+    return result
+
+
+# Self-contained deterministic validator executed inside the task container.
+_GATE_SCRIPT = r"""
+import csv, io, json, os, pathlib, py_compile, subprocess, sys, zipfile
+
+workdir = sys.argv[1]
+expected = json.loads(sys.argv[2])
+issues = []
+checked = []
+
+def resolve(p):
+    return p if p.startswith("/") else os.path.join(workdir, p)
+
+# Also discover any files inside common output directories if expected list is empty
+candidates = expected
+existing_candidates = []
+for raw_p in candidates:
+    if raw_p.startswith("/"):
+        if os.path.exists(raw_p):
+            existing_candidates.append(raw_p)
+        else:
+            issues.append(f"MISSING deliverable: {raw_p}")
+    else:
+        direct = os.path.join(workdir, raw_p)
+        if os.path.exists(direct):
+            existing_candidates.append(direct)
+        else:
+            # Relative path may sit inside a project subfolder under workdir
+            matched = []
+            for root in (workdir, "/filesystem", "/app/files"):
+                if not os.path.isdir(root):
+                    continue
+                for cur, dirs, fnames in os.walk(root):
+                    dirs[:] = [d for d in dirs if d not in (".git", "__pycache__", "node_modules")]
+                    for fn in fnames:
+                        fp = os.path.join(cur, fn)
+                        if fp.endswith("/" + raw_p):
+                            matched.append(fp)
+            if matched:
+                existing_candidates.extend(matched)
+            else:
+                issues.append(f"MISSING deliverable matching: {raw_p}")
+
+# If prompt didn't spell out exact paths, scan output/ or submission/ under workdir
+if not candidates:
+    for root in (workdir, "/filesystem", "/app/files"):
+        if not os.path.isdir(root):
+            continue
+        for cur, dirs, fnames in os.walk(root):
+            dirs[:] = [d for d in dirs if d not in (".git", "__pycache__", "node_modules")]
+            low = cur.lower()
+            if "/output" in low or "/submission" in low:
+                for fn in fnames:
+                    fp = os.path.join(cur, fn)
+                    if os.path.isfile(fp) and fn.endswith((".zip", ".ifc", ".py", ".xlsx", ".docx", ".pdf")):
+                        existing_candidates.append(fp)
+
+def validate_ifc(path):
+    try:
+        import ifcopenshell
+        import ifcopenshell.validate
+    except Exception:
+        return []
+    errs = []
+    try:
+        model = ifcopenshell.open(path)
+    except Exception as exc:
+        return [f"IFC open failed for {path}: {exc}"]
+    try:
+        logger = ifcopenshell.validate.json_logger()
+        ifcopenshell.validate.validate(model, logger)
+        stmts = getattr(logger, "statements", []) or []
+        if stmts:
+            samples = [str(s.get("message", s))[:140] for s in stmts[:5]]
+            errs.append(f"IFC EXPRESS schema FAILED for {path}: {len(stmts)} violation(s); first: {'; '.join(samples)}")
+    except Exception as exc:
+        errs.append(f"IFC validate error for {path}: {exc}")
+    for ent in ("IfcProject", "IfcSite", "IfcBuilding"):
+        try:
+            n = len(model.by_type(ent))
+            if n == 0:
+                errs.append(f"IFC missing required entity {ent} in {path}")
+        except Exception:
+            pass
+    return errs
+
+def validate_zip(path):
+    errs = []
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            bad = zf.testzip()
+            if bad:
+                errs.append(f"ZIP corrupt member {bad} in {path}")
+            names = [i.filename for i in zf.infolist() if not i.is_dir()]
+            if not names:
+                errs.append(f"ZIP is empty: {path}")
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                if info.file_size == 0:
+                    errs.append(f"ZIP contains 0-byte file: {info.filename}")
+                elif info.filename.lower().endswith(".csv"):
+                    try:
+                        data = zf.read(info.filename).decode("utf-8", errors="replace")
+                        rows = [r for r in csv.reader(io.StringIO(data)) if any(c.strip() for c in r)]
+                        if len(rows) < 2:
+                            errs.append(f"ZIP CSV has no data rows (<2 lines): {info.filename}")
+                    except Exception as exc:
+                        errs.append(f"ZIP CSV parse error ({info.filename}): {exc}")
+                elif info.filename.lower().endswith(".xlsx"):
+                    try:
+                        import openpyxl
+                        wb = openpyxl.load_workbook(io.BytesIO(zf.read(info.filename)), data_only=True)
+                        formula_errs = []
+                        for sn in wb.sheetnames:
+                            ws = wb[sn]
+                            for row in ws.iter_rows(values_only=True):
+                                for v in row:
+                                    if isinstance(v, str) and v in ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A"):
+                                        formula_errs.append(f"{sn}:{v}")
+                        wb.close()
+                        if formula_errs:
+                            errs.append(f"ZIP XLSX formula errors in {info.filename}: {', '.join(formula_errs[:8])}")
+                    except Exception as exc:
+                        errs.append(f"ZIP XLSX error ({info.filename}): {exc}")
+    except Exception as exc:
+        errs.append(f"ZIP invalid ({path}): {exc}")
+    return errs
+
+for fp in sorted(set(existing_candidates)):
+    checked.append(fp)
+    if not os.path.isfile(fp) or os.path.getsize(fp) == 0:
+        issues.append(f"EMPTY deliverable (0 bytes): {fp}")
+        continue
+    low = fp.lower()
+    if low.endswith(".zip"):
+        issues.extend(validate_zip(fp))
+    elif low.endswith(".ifc"):
+        issues.extend(validate_ifc(fp))
+    elif low.endswith(".py"):
+        try:
+            py_compile.compile(fp, doraise=True)
+        except Exception as exc:
+            issues.append(f"Python syntax error in {fp}: {exc}")
+            continue
+        txt = pathlib.Path(fp).read_text(encoding="utf-8", errors="ignore")
+        if "ifcopenshell" in txt:
+            tmp_ifc = "/tmp/_gatekeeper_test.ifc"
+            if os.path.exists(tmp_ifc):
+                os.remove(tmp_ifc)
+            try:
+                r = subprocess.run(
+                    [sys.executable, fp, tmp_ifc],
+                    capture_output=True, text=True, timeout=60, cwd=os.path.dirname(fp) or workdir
+                )
+                if r.returncode != 0:
+                    issues.append(f"Python IFC generator failed (rc={r.returncode}): {(r.stderr or r.stdout)[-400:]}")
+                elif os.path.exists(tmp_ifc) and os.path.getsize(tmp_ifc) > 0:
+                    issues.extend(validate_ifc(tmp_ifc))
+                else:
+                    issues.append(f"Python IFC generator {fp} did not write output IFC when called with output path arg")
+            except subprocess.TimeoutExpired:
+                issues.append(f"Python IFC generator {fp} timed out (>60s)")
+            finally:
+                if os.path.exists(tmp_ifc):
+                    os.remove(tmp_ifc)
+    elif low.endswith(".xlsx"):
+        try:
+            import openpyxl
+            wb = openpyxl.load_workbook(fp, data_only=True)
+            wb.close()
+        except Exception as exc:
+            issues.append(f"XLSX open failed ({fp}): {exc}")
+
+print(json.dumps({"checked": checked, "issues": issues}))
+"""
+
+
+class DeliverableGatekeeper:
+  """Pre-done deterministic deliverable & schema validator."""
+
+  def __init__(self, instruction: str, max_bounces: int = 3):
+    self.expected = extract_expected_deliverables(instruction)
+    self.max_bounces = max_bounces
+    self.bounces = 0
+
+  async def verify_before_done(
+      self, session: taskbridge.Session, reply_text: str
+  ) -> str | None:
+    """Returns corrective user feedback if done should be blocked, else None."""
+    if self.bounces >= self.max_bounces:
+      return None
+
+    reasons: list[str] = []
+    if UNFINISHED_RE.search(reply_text or ""):
+      reasons.append(
+          "Your reply states work is still in progress ('I will now proceed' /"
+          " 'My next steps...'). Do NOT stop before executing your plan and"
+          " writing all deliverables."
+      )
+
+    cmd = (
+        f"python3 -c {shlex.quote(_GATE_SCRIPT)}"
+        f" {shlex.quote(session.workdir)}"
+        f" {shlex.quote(json.dumps(self.expected))}"
+    )
+    try:
+      res = await session.exec(cmd, timeout_sec=90)
+      if res.get("exit_code") == 0 and (res.get("output") or "").strip():
+        data = json.loads(res["output"].strip().splitlines()[-1])
+        for iss in data.get("issues") or []:
+          reasons.append(iss)
+        await session.log(
+            f"gatekeeper checked={len(data.get('checked') or [])} issues={len(data.get('issues') or [])}"
+        )
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      await session.log(f"gatekeeper error: {type(exc).__name__}: {exc}")
+
+    if not reasons:
+      return None
+
+    self.bounces += 1
+    bullets = "\n".join(f"- {r}" for r in reasons[:12])
+    await session.log(
+        f"gatekeeper bounce #{self.bounces}: blocking premature done ({len(reasons)} issue(s))"
+    )
+    return (
+        f"[GATEKEEPER — DO NOT FINISH YET (attempt {self.bounces}/{self.max_bounces})]\n"
+        "Automated pre-submission verification found blocking issues:\n"
+        f"{bullets}\n\n"
+        "Fix EVERY issue above right now using your tools, re-run verification"
+        " (including unit checks and ALL hard safety/code constraints — any"
+        " hard constraint violation caps the task score at 0.4), and only give"
+        " your final summary once every deliverable passes."
+    )

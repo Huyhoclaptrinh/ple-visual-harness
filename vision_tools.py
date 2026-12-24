@@ -206,7 +206,24 @@ def _overlay_grid(img: Any, grid: str) -> Any:
   # Outer frame
   draw.rectangle([(0, 0), (w - 1, h - 1)], outline=(30, 90, 210, 180), width=lw + 1)
 
-  # Labels in top-left of each grid cell + normalized ticks on top/left margins
+  # Normalized axis ticks (0.25, 0.50, 0.75) along top & left borders
+  tick_bg = (30, 90, 210, 205)
+  tick_len = max(6, min(14, min(w, h) // 100))
+  for frac in (0.25, 0.50, 0.75):
+    lbl = f"{frac:.2f}"
+    tx = int(round(w * frac))
+    draw.line([(tx, 0), (tx, tick_len)], fill=tick_bg, width=max(2, lw))
+    tbx = max(2, min(w - 36, tx - 17))
+    tby_top = 24
+    draw.rectangle([(tbx, tby_top), (tbx + 34, tby_top + 14)], fill=tick_bg)
+    draw.text((tbx + 4, tby_top + 1), lbl, fill=txt_color)
+    ty = int(round(h * frac))
+    draw.line([(0, ty), (tick_len, ty)], fill=tick_bg, width=max(2, lw))
+    tby = max(24, min(h - 16, ty + 24))
+    draw.rectangle([(4, tby), (38, tby + 14)], fill=tick_bg)
+    draw.text((8, tby + 1), lbl, fill=txt_color)
+
+  # Labels in top-left of each grid cell
   for r in range(rows):
     for c in range(cols):
       cx = int(round(w * c / cols)) + 4

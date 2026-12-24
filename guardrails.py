@@ -284,6 +284,8 @@ def validate_ifc(path):
             pass
     # Geometry body sanity check: site massing models need Representation on buildings;
     # MEP/routing models need flow/pipe/cable segments with geometry.
+    mep_ents = 0
+    buildings = []
     try:
         mep_ents = (
             len(model.by_type("IfcFlowSegment"))
@@ -306,48 +308,88 @@ def validate_ifc(path):
             errs.append(f"IFC contains 0 IfcShapeRepresentation entities (no 3D geometry) in {path}")
     except Exception:
         pass
-    # Pairwise 3D AABB hard clash check for MEP models (bounded to 350 elements / 15s)
+    # Unit-scale & 3D geometry checks.
+    # NOTE: ifcopenshell.geom.create_shape always converts vertices to SI meters
+    # regardless of the file's declared length unit; we still check calculate_unit_scale
+    # defensively to catch invalid/missing unit definitions.
     try:
         import time as _t
         import ifcopenshell.geom as _geom
+        try:
+            import ifcopenshell.util.unit as _unit
+            unit_scale = _unit.calculate_unit_scale(model)
+            if unit_scale is None or unit_scale <= 0:
+                errs.append(f"IFC has invalid length unit scale ({unit_scale}) in {path}")
+        except Exception:
+            unit_scale = None
+        settings = _geom.settings()
+        settings.set("use-world-coords", True)
+        t0 = _t.monotonic()
+        def aabb(ent):
+            if _t.monotonic() - t0 > 15.0:
+                return None
+            try:
+                shape = _geom.create_shape(settings, ent)
+                vs = shape.geometry.verts
+                if not vs or len(vs) < 3:
+                    return None
+                xs, ys, zs = vs[0::3], vs[1::3], vs[2::3]
+                return (min(xs), min(ys), min(zs), max(xs), max(ys), max(zs))
+            except Exception:
+                return None
+        def overlaps(a, b, tol):
+            return (
+                a[0] + tol < b[3] and b[0] + tol < a[3]
+                and a[1] + tol < b[4] and b[1] + tol < a[4]
+                and a[2] + tol < b[5] and b[2] + tol < a[5]
+            )
+        # Check non-degenerate IfcBuilding bounding-box volume (> 0) for buildings with Representation
+        for b in buildings[:20]:
+            if getattr(b, "Representation", None) is None:
+                continue
+            bb = aabb(b)
+            if bb is not None:
+                vol = (bb[3] - bb[0]) * (bb[4] - bb[1]) * (bb[5] - bb[2])
+                if vol <= 1e-6:
+                    bname = getattr(b, "Name", None) or getattr(b, "GlobalId", "?")
+                    errs.append(f"IFC IfcBuilding '{bname}' has degenerate/zero bounding-box volume ({vol:.3e} m^3) in {path}")
+        # Pairwise 3D AABB hard clash checks for MEP models (bounded runtime / 15s)
+        # 1) MEP vs structural/architectural obstacles
+        # 2) Inter-service MEP vs MEP (cable carrier vs pipe vs duct)
         mep_types = ("IfcFlowSegment", "IfcCableCarrierSegment", "IfcPipeSegment", "IfcDuctSegment")
         obs_types = ("IfcColumn", "IfcBeam", "IfcWall", "IfcSlab", "IfcFurnishingElement", "IfcBuildingElementProxy", "IfcFireSuppressionTerminal")
-        mep_list, obs_list = [], []
+        mep_by_id = {}
         for et in mep_types:
-            mep_list.extend(model.by_type(et))
+            for e in model.by_type(et):
+                mep_by_id.setdefault(e.id(), e)
+        obs_by_id = {}
         for et in obs_types:
-            obs_list.extend(model.by_type(et))
-        # Deduplicate by entity id and cap runtime safely
-        mep_list = list({e.id(): e for e in mep_list}.values())[:200]
-        obs_list = list({e.id(): e for e in obs_list}.values())[:200]
-        if mep_list and obs_list:
-            settings = _geom.settings()
-            settings.set("use-world-coords", True)
-            t0 = _t.monotonic()
-            def aabb(ent):
-                if _t.monotonic() - t0 > 15.0:
-                    return None
-                try:
-                    shape = _geom.create_shape(settings, ent)
-                    vs = shape.geometry.verts
-                    if not vs or len(vs) < 3:
-                        return None
-                    xs, ys, zs = vs[0::3], vs[1::3], vs[2::3]
-                    return (min(xs), min(ys), min(zs), max(xs), max(ys), max(zs))
-                except Exception:
-                    return None
-            mep_boxes = [(getattr(e, "Name", None) or str(e.id()), b) for e in mep_list if (b := aabb(e)) is not None]
+            for e in model.by_type(et):
+                obs_by_id.setdefault(e.id(), e)
+        def service_group(ent):
+            if ent.is_a("IfcCableCarrierSegment"):
+                return "cable"
+            if ent.is_a("IfcPipeSegment"):
+                return "pipe"
+            if ent.is_a("IfcDuctSegment"):
+                return "duct"
+            return "flow"
+        mep_list = list(mep_by_id.values())[:200]
+        obs_list = list(obs_by_id.values())[:200]
+        tol = 0.002  # 2 mm shrink tolerance in SI meters (create_shape output)
+        mep_boxes = []
+        if mep_list:
+            for e in mep_list:
+                b = aabb(e)
+                if b is not None:
+                    mep_boxes.append((getattr(e, "Name", None) or str(e.id()), service_group(e), b))
+        if mep_boxes and obs_list:
             obs_boxes = [(getattr(e, "Name", None) or str(e.id()), b) for e in obs_list if (b := aabb(e)) is not None]
-            tol = 0.002  # 2 mm shrink tolerance if meters; conservative if mm
             clashes = 0
             samples = []
-            for mn, a in mep_boxes:
+            for mn, _, a in mep_boxes:
                 for on, b in obs_boxes:
-                    if (
-                        a[0] + tol < b[3] and b[0] + tol < a[3]
-                        and a[1] + tol < b[4] and b[1] + tol < a[4]
-                        and a[2] + tol < b[5] and b[2] + tol < a[5]
-                    ):
+                    if overlaps(a, b, tol):
                         clashes += 1
                         if len(samples) < 5:
                             samples.append(f"{mn} x {on}")
@@ -355,6 +397,25 @@ def validate_ifc(path):
                 errs.append(
                     f"IFC 3D clash check found {clashes} hard AABB overlap(s) between MEP and obstacles"
                     f" (samples: {', '.join(samples)}). Resolve ALL clashes to 0 before finalizing!"
+                )
+        # Inter-service MEP-to-MEP clashes (ignore same-service & generic 'flow' vs 'flow')
+        if len(mep_boxes) >= 2:
+            mep_clashes = 0
+            mep_samples = []
+            inter_pairs = {("cable", "pipe"), ("cable", "duct"), ("pipe", "duct")}
+            for i in range(len(mep_boxes)):
+                n1, g1, a = mep_boxes[i]
+                for j in range(i + 1, len(mep_boxes)):
+                    n2, g2, b = mep_boxes[j]
+                    if (g1, g2) in inter_pairs or (g2, g1) in inter_pairs:
+                        if overlaps(a, b, tol):
+                            mep_clashes += 1
+                            if len(mep_samples) < 5:
+                                mep_samples.append(f"{n1}({g1}) x {n2}({g2})")
+            if mep_clashes > 0:
+                errs.append(
+                    f"IFC 3D inter-service MEP clash check found {mep_clashes} hard AABB overlap(s)"
+                    f" across cable/pipe/duct services (samples: {', '.join(mep_samples)}). Resolve ALL clashes to 0 before finalizing!"
                 )
     except Exception:
         pass

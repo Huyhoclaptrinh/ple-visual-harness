@@ -268,8 +268,9 @@ VISION_TOOLS = [
     tool(
         "view_sheet",
         "Render a drawing image (.png/.jpg/.webp) or a PDF page with a labeled"
-        " coordinate grid overlay (A1..D4 by default) so you can see the layout"
-        " and pick cells to zoom into.",
+        " coordinate grid overlay (A1..D4 by default) and normalized axis ticks"
+        " (0.25, 0.50, 0.75) along top/left borders so you can locate title"
+        " blocks, legends, schedules, and pick cells or boxes to zoom into.",
         ["path"],
         path={"type": "string"},
         page={"type": "integer", "description": "1-indexed PDF page number."},
@@ -281,15 +282,20 @@ VISION_TOOLS = [
     ),
     tool(
         "zoom_region",
-        "High-resolution crop of a specific grid cell (e.g. 'B2' or range"
-        " 'B2:C3') or normalized box [x1,y1,x2,y2] on a drawing image or PDF"
-        " page. Also returns vector text inside the crop for PDFs.",
+        "High-resolution crop of a specific grid cell (e.g. 'B2'), legend/"
+        "title-block corner (e.g. 'D4'), strip/corridor crop for tracing pipes,"
+        " conduits, or grid lines (e.g. 'A2:D2' or 'B1:B4'), or normalized box"
+        " [x1,y1,x2,y2] matching the 0.25/0.50/0.75 axis ticks. Also returns"
+        " vector text inside the crop for PDFs.",
         ["path"],
         path={"type": "string"},
         page={"type": "integer", "description": "1-indexed PDF page number."},
         grid_cell={
             "type": "string",
-            "description": "Cell or range from view_sheet, e.g. 'B2' or 'B2:C3'.",
+            "description": (
+                "Cell or range from view_sheet, e.g. 'B2', 'D4' (legend/title"
+                " block), or 'A2:D2' (horizontal corridor strip)."
+            ),
         },
         grid={
             "type": "string",

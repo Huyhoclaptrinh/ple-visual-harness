@@ -41,11 +41,18 @@ REL_DELIV_RE = re.compile(
     re.I,
 )
 UNFINISHED_RE = re.compile(
-    r"\b(let me (?:first|now|begin|start|write|build|check|explore)"
-    r"|i(?:'ll| will) (?:now |first )?(?:implement|build|write|create|generate|proceed|start)"
+    r"\b(let me (?:first|now|begin|start|write|build|check|fix|verify|re-read|inspect|review|examine|compute|calculate|update|run|explore)"
+    r"|i need to (?:re-read|check|fix|verify|compute|calculate|write|build|inspect)"
+    r"|i(?:'ll| will) (?:now |first )?(?:implement|build|write|create|generate|proceed|start|fix|check|verify)"
     r"|my next steps? will be|next,? i will|i plan to|i still need to|todo:)\b",
     re.I,
 )
+
+
+def is_narration_turn(reply_text: str) -> bool:
+  """Returns True for short mid-task planning/narration turns lacking tool calls."""
+  stripped = (reply_text or "").strip()
+  return bool(stripped) and len(stripped) < 700 and bool(UNFINISHED_RE.search(stripped))
 
 
 def extract_expected_deliverables(instruction: str) -> list[str]:
@@ -299,6 +306,58 @@ def validate_ifc(path):
             errs.append(f"IFC contains 0 IfcShapeRepresentation entities (no 3D geometry) in {path}")
     except Exception:
         pass
+    # Pairwise 3D AABB hard clash check for MEP models (bounded to 350 elements / 15s)
+    try:
+        import time as _t
+        import ifcopenshell.geom as _geom
+        mep_types = ("IfcFlowSegment", "IfcCableCarrierSegment", "IfcPipeSegment", "IfcDuctSegment")
+        obs_types = ("IfcColumn", "IfcBeam", "IfcWall", "IfcSlab", "IfcFurnishingElement", "IfcBuildingElementProxy", "IfcFireSuppressionTerminal")
+        mep_list, obs_list = [], []
+        for et in mep_types:
+            mep_list.extend(model.by_type(et))
+        for et in obs_types:
+            obs_list.extend(model.by_type(et))
+        # Deduplicate by entity id and cap runtime safely
+        mep_list = list({e.id(): e for e in mep_list}.values())[:200]
+        obs_list = list({e.id(): e for e in obs_list}.values())[:200]
+        if mep_list and obs_list:
+            settings = _geom.settings()
+            settings.set("use-world-coords", True)
+            t0 = _t.monotonic()
+            def aabb(ent):
+                if _t.monotonic() - t0 > 15.0:
+                    return None
+                try:
+                    shape = _geom.create_shape(settings, ent)
+                    vs = shape.geometry.verts
+                    if not vs or len(vs) < 3:
+                        return None
+                    xs, ys, zs = vs[0::3], vs[1::3], vs[2::3]
+                    return (min(xs), min(ys), min(zs), max(xs), max(ys), max(zs))
+                except Exception:
+                    return None
+            mep_boxes = [(getattr(e, "Name", None) or str(e.id()), b) for e in mep_list if (b := aabb(e)) is not None]
+            obs_boxes = [(getattr(e, "Name", None) or str(e.id()), b) for e in obs_list if (b := aabb(e)) is not None]
+            tol = 0.002  # 2 mm shrink tolerance if meters; conservative if mm
+            clashes = 0
+            samples = []
+            for mn, a in mep_boxes:
+                for on, b in obs_boxes:
+                    if (
+                        a[0] + tol < b[3] and b[0] + tol < a[3]
+                        and a[1] + tol < b[4] and b[1] + tol < a[4]
+                        and a[2] + tol < b[5] and b[2] + tol < a[5]
+                    ):
+                        clashes += 1
+                        if len(samples) < 5:
+                            samples.append(f"{mn} x {on}")
+            if clashes > 0:
+                errs.append(
+                    f"IFC 3D clash check found {clashes} hard AABB overlap(s) between MEP and obstacles"
+                    f" (samples: {', '.join(samples)}). Resolve ALL clashes to 0 before finalizing!"
+                )
+    except Exception:
+        pass
     return errs
 
 def validate_zip(path):
@@ -396,7 +455,7 @@ print(json.dumps({"checked": checked, "issues": issues}))
 class DeliverableGatekeeper:
   """Pre-done deterministic deliverable & schema validator."""
 
-  def __init__(self, instruction: str, max_bounces: int = 3):
+  def __init__(self, instruction: str, max_bounces: int = 4):
     self.expected = extract_expected_deliverables(instruction)
     self.max_bounces = max_bounces
     self.bounces = 0

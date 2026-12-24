@@ -886,6 +886,7 @@ class Agent:
     self.token_limit = "max_completion_tokens"
     self.effort = {"reasoning_effort": EFFORT}
     self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
+    self.use_streaming = os.environ.get("USE_STREAMING", "1") == "1"
     self.finish_margin = FINISH_MARGIN_SEC
     self.loop_guard = guardrails.LoopDetector() if ENABLE_GATEKEEPER else None
     self.gatekeeper = (
@@ -949,7 +950,7 @@ class Agent:
         },
         {"role": "user", "content": user_prompt},
     ]
-    nudges, head = 0, ""
+    nudges, narration_nudges, head = 0, 0, ""
     while True:
       self._turn += 1
       self._update_effort_for_turn()
@@ -983,6 +984,24 @@ class Agent:
           })
           continue
         if visible(reply.text) or nudges >= 2:
+          if (
+              ENABLE_GATEKEEPER
+              and narration_nudges < 15
+              and guardrails.is_narration_turn(text)
+              and (left is None or left > self.finish_margin + 90)
+          ):
+            narration_nudges += 1
+            await self.session.log(f"narration nudge #{narration_nudges}")
+            nudges, head = 0, ""
+            self.messages.append({
+                "role": "user",
+                "content": (
+                    "Do not stop to narrate your next step — call your tools"
+                    " right now to execute it and finish/verify all"
+                    " deliverables."
+                ),
+            })
+            continue
           if (
               self.gatekeeper is not None
               and visible(reply.text)
@@ -1235,6 +1254,12 @@ class Agent:
         return reply
       except openai.APIStatusError as exc:
         if exc.status_code == 400 and await self.remedy(str(exc)):
+          continue
+        if exc.status_code == 403 and self.use_streaming:
+          await self.session.log(
+              "switching to non-streaming mode after HTTP 403"
+          )
+          self.use_streaming = False
           continue
         if not (exc.status_code in (408, 409, 429) or exc.status_code >= 500):
           raise
@@ -1523,6 +1548,9 @@ class Agent:
       if self.responses:
         await self.respond(reply, messages, tool_choice)
         return
+      if not self.use_streaming:
+        await self.create_non_streaming(reply, messages, tool_choice)
+        return
       stream = await client.chat.completions.create(
           model=MODEL,
           messages=marked(messages),
@@ -1576,6 +1604,42 @@ class Agent:
       # some open models leak chat-template tokens into it
       call["name"] = call["name"].split("<|")[0].strip()
     return reply
+
+  async def create_non_streaming(
+      self, reply: Reply, messages: list[dict[str, Any]], tool_choice: str
+  ) -> None:
+    """Fallback non-streaming Chat Completions call preserving tool extras."""
+    resp = await client.chat.completions.create(
+        model=MODEL,
+        messages=marked(messages),
+        tools=self.tools,
+        tool_choice=tool_choice,
+        stream=False,
+        **self.effort,
+        **{self.token_limit: self.max_output},
+    )
+    reply.usage = resp.usage
+    if not resp.choices:
+      return
+    choice = resp.choices[0]
+    msg = choice.message
+    reply.finish = choice.finish_reason or "stop"
+    reply.text = msg.content or ""
+    reply.reasoning = (
+        getattr(msg, "reasoning_content", None)
+        or getattr(msg, "reasoning", None)
+        or ""
+    )
+    reply.extra = extra_fields(msg, DELTA_FIELDS)
+    for idx, tc in enumerate(msg.tool_calls or []):
+      fn = tc.function
+      reply.calls[idx] = {
+          "id": getattr(tc, "id", None) or "",
+          "name": (getattr(fn, "name", None) or "") if fn else "",
+          "arguments": (getattr(fn, "arguments", None) or "") if fn else "",
+          "extra": extra_fields(tc, CALL_FIELDS),
+          "function_extra": extra_fields(fn, FUNCTION_FIELDS) if fn else {},
+      }
 
   async def respond(
       self, reply: Reply, messages: list[dict[str, Any]], tool_choice: str

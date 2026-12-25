@@ -238,14 +238,21 @@ def _overlay_grid(img: Any, grid: str) -> Any:
 
 
 def _encode_image(img: Any) -> tuple[str, str, int]:
-  """Encodes PIL RGB image as base64 data URL (PNG, or JPEG fallback if large)."""
+  """Encodes PIL image as 3-channel RGB base64 data URL (PNG, or JPEG fallback).
+
+  Note: Never pass optimize=True to Pillow's PNG encoder because it silently
+  down-converts monochrome RGB PDF renders to 1-channel grayscale (color type 0),
+  which Vertex AI Gemma 4 rejects with HTTP 400.
+  """
+  rgb = img.convert("RGB")
   buf = io.BytesIO()
-  img.save(buf, format="PNG", optimize=True)
+  rgb.save(buf, format="PNG", optimize=False)
   raw = buf.getvalue()
   mime = "image/png"
-  if len(raw) > MAX_PNG_B64_BYTES:
+  is_truecolor_rgb_png = len(raw) > 25 and raw[25] == 2
+  if len(raw) > MAX_PNG_B64_BYTES or not is_truecolor_rgb_png:
     buf = io.BytesIO()
-    img.convert("RGB").save(buf, format="JPEG", quality=88, optimize=True)
+    rgb.save(buf, format="JPEG", quality=88, optimize=True)
     raw = buf.getvalue()
     mime = "image/jpeg"
   b64 = base64.b64encode(raw).decode("ascii")

@@ -1,0 +1,21 @@
+All deliverables are complete, verified, and reopen correctly. Every key number carries its unit and is traced to a source document.
+
+## Summary
+
+**Deliverables (in `output/`):**
+- `output/CFDME-2025-041_E119_validation_memo_20251010.docx` — the validation memo (12 sections, 4 tables; governing form S/D/E/u_val on one line; crossing times to the nearest minute; limits as they fall; every number with its unit).
+- `output/CFDME-2025-041_note_for_Bianca_20251010.docx` — the short, send-today paragraph for Bianca Rennert.
+
+**Bottom line:** The E119 companion simulation does **not** validate.
+
+- **Assembly-in-run vs certification:** Yes — the run is built on **OAS-WUI-01_revC**, which matches the Ironwood-certified / Red Butte as-tested geometry parameter-for-parameter (leaf 50 mm, cavity 205 mm open-air, overall 305 mm, siliceous aggregate, 9-gauge/3.8 mm galvanized truss ties at 600 mm o.c., 25 mm embedment). It rests on the companion-CSV header, the mesh-log "Source geometry: revC" line (exported with the signed SOW 10/08, meshed 10/09 AM), the revC FreeCAD properties, and the dimensioned section drawing. **revD** (parapet, sent 10/09 16:12, after the mesh) was not run and would fall outside the certification scope.
+- **Governing criterion / time reached:** single-point (181 °C rise) governs; reached at **131 min** in the run (131 min vs avg 176 min) and at **118 min** in the test (118 min vs avg 163 min).
+- **§7 stub prediction (S = 131 min) stands** — it is the correct governing crossing; what was missing is the (non-validated) conclusion.
+- **Experimental value adopted: D = 118 min** (certified single-point endurance). **Bianca's 129 min rejected** — not a reissued report/certification; §6 requires the certified D, and Ironwood §4 reserves any change to a reissued Red Butte report + new Ironwood certification.
+- **Error / criterion / uncertainty / comparison:** E = S − D = **+13 min**; primary acceptance criterion = 0.10·D = **11.8 min** (|E| = 13 min > 11.8 min → **fails**); u_val = ±√(4²+6²+5²) = **±8.8 min** (|E| = 13 min > 8.8 min → exceeds combined uncertainty, resolved as a **model error**); sign is non-conservative (over-predicts endurance).
+- **Largest prediction that would clear:** 1.10·D = **129.8 min** (≈130 min); S = 131 min misses by ~1.2 min.
+- **Two comparisons:** criteria separation is identical (**45 min** test vs **45 min** run); governing point above the nine-point mean at governance is **85 °C** test vs **91 °C** run. The model reproduces the structure faithfully (right governing mode, exact separation, near-exact bridge dominance) but is uniformly late — pointing to bulk-path bias, so rework belongs to **material-property review + boundary-condition audit** (not mesh/tie architecture). **No rework has started** (only unrelated CO-001/CO-002 on 10/09).
+- **Rest of Phase 1:** §7 must carry the non-validated finding; §8 must state the bias; the wildfire LES inherits the +13-min bias; "validated against the certified test" launch language is not supportable; the 10/27/2025 Red Butte wildfire window is a separate future validation.
+- **Wildfire claim:** this exercise is a standard-furnace model-verification check, not a wildfire survival prediction — it does **not** establish outperformance of wood-frame. Gap-closers: (1) close E119 validation via rework + re-run; (2) validate the wildfire config against the 10/27 wildfire-phase test; (3) a head-to-head wood-frame wildfire comparison. Future comparisons must be reported as **E = S − D with u_val** (never yes/no), S/D/E/u_val on one line, judged against |E| ≤ 0.10·D and the two secondary comparisons.
+- **Bianca's figure if substantiated:** would move the rating **1-hour → 2-hour** (129 min > 120-min rung, < 180-min rung). Only **Marla Kettering, PE (AZ #45106), Ironwood** may act on a reissued Red Butte report + new certification. **Stamp language:** "CFD thermal analysis only. Fire-resistance rating certified separately by others."
+- **Checklist disposition:** **CLOSE Item 6** (E ± u_val reporting) and **Item 7** (geometry-revision cross-check performed in §2); **STAY OPEN: 2, 3, 4, 5, 9, 10** (1 and 8 already closed).

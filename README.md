@@ -1,101 +1,74 @@
-# custom-openai: full-featured custom harness on the OpenAI API
+# Vector-First, Vision-Second: `ple-visual-harness`
 
-The most complete reference harness in this repository. It talks to the model via the OpenAI Chat Completions API (the Responses API for OpenAI's GPT-6 models) using `MODEL_BASE_URL`, `MODEL_API_KEY`, and `MODEL_NAME`, so the exact same code runs against any `google-cloud/<id>` model (by default `google-cloud/gpt-oss-120b`) and, for local runs, against OpenAI or a model you serve ([`local-model`](../local-model/) uses `serve.py` unchanged). For a stripped-down version of the core loop in under 250 lines, see [`minimal`](../minimal/).
+An open-source agent harness for **Physical-Engineering's Last Exam (PLE)** that treats technical drawings and project folders as structured vector-and-spatial documents rather than flat images—combining zero-token PDF/workspace pre-indexing, grid-guided active visual zoom, deterministic deliverable verification, and adaptive reasoning effort under strict container budgets (2 vCPU, 4 GB RAM, no GPU).
 
-| File | Purpose |
-|---|---|
-| `serve.py` | Agent loop, container and MCP tools, context compaction, and deadline management |
-| `taskbridge.py` | Serve protocol implementation (shared across Python samples) |
-| `requirements.txt` | Pinned `openai` and `websockets` dependencies |
-| `submission.yaml` | Model declaration, build command, and server startup command |
+- **License:** Apache-2.0 (`LICENSE`)
+- **Primary Stage 1 / Stage 2 Submission (`main`):** `google-cloud/glm-5.2` (v3 harness, `95fdefe` + exported 29/29 `artifacts/`)
+- **Cross-Model Ablation Branch (`feat/step3-v4-multimodal`):** `google-cloud/gemma-4-26b` (v4 multimodal, `0ea7a5a`)
 
-## How it works
+## 4-Layer Architecture
 
-### Tools and MCP discovery
-The model gets four core tools that execute inside the task container: `bash`,
-`read_file`, `write_file` (with `append` support for large files), and
-`edit_file` (exact string replacement).
-
-When a task provides MCP servers (documents, spreadsheets, email, CAD, etc.),
-small catalogs (up to 128 total tools and under 40,000 characters of schema
-JSON) are exposed directly as function tools. When the catalog is larger, the
-prompt lists the available MCP servers and provides `mcp_find` and `mcp_call`
-tools so the model can search and invoke them on demand without bloating every
-prompt.
-
-### GPT-6 on the Responses API
-In a local run on `openai/<model>`, OpenAI's GPT-6 models (such as
-`gpt-6-astra`) reject requests that combine function tools with
-`reasoning_effort` on `/v1/chat/completions`, so `serve.py` calls them through
-the Responses API at `max` effort (and automatically falls back to the Responses
-API if any other model returns that `400`). The harness keeps its internal
-message history in Chat Completions format and converts it on each call, passing
-`store: false` and round-tripping output items (including encrypted reasoning
-items) across turns. All other models, including `local-model`, use Chat
-Completions.
-
-### Streaming and deadline handling
-Every model call is streamed. Tool calls execute and return results along with
-the remaining time from `limits.agent_timeout_sec`. If a response is truncated
-at the token limit or empty, the harness prompts the model to continue and
-stitches truncated replies together.
-
-`serve.py` caps every `bash` command's timeout so it ends before the wrap-up
-window. Three minutes before the task deadline, it interrupts any in-flight
-stream and asks the model for its final summary. If time runs out before the summary finishes,
-whatever text has streamed so far is sent as `final_message`.
-
-### Retries and context compaction
-Assistant messages preserve provider-specific fields (such as Gemini thought
-signatures and Claude signed thinking blocks), and Claude calls mark the system
-prompt and newest message with `cache_control` for prompt caching. Timeouts,
-`429` rate limits, `5xx` errors, dropped connections, mid-stream errors, and
-streams that end without a finish reason are retried up to five times with
-backoff (`RETRY_WAITS`, 5 seconds to 2 minutes, stopping before the wrap-up
-window) without adding failed partial responses to the conversation. If an
-endpoint rejects `max_completion_tokens`, the harness falls back to `max_tokens`
-or lowers the requested limit automatically.
-
-To keep long runs within the context window, large tool outputs are head/tail
-truncated immediately. Once the prompt exceeds `COMPACT_AT_TOKENS` (or if the
-endpoint returns a context-length error), the harness first trims older tool
-outputs that the model has already seen. If the conversation is still too large,
-it asks the model to summarize older turns into concise notes while preserving
-Claude's signed thinking blocks on the recent turns kept in history.
-
-## Configuring the model
-
-```yaml
-model_api: google-cloud/gpt-oss-120b
-```
-
-A `google-cloud/<id>` entry contains no API key; the harness reads the key from
-environment variables. To switch models, set `model_api` to another
-`google-cloud/<id>` model. For a local run on your own OpenAI key, set
-`model_api: openai/<model>` and put `OPENAI_API_KEY` in your environment or
-`--env-file`; such an entry is not accepted for submission
-([`docs/models.md`](../../docs/models.md#your-own-model-local-runs-only)).
-
-Optional settings under `env:` in `submission.yaml`:
-
-| Variable | Default | Description |
+| File | Layer | Role |
 |---|---|---|
-| `MAX_OUTPUT_TOKENS` | `32000` | Max completion tokens per call (lowered automatically if the endpoint enforces a smaller cap). For GPT 6 Astra in a local run, whose reasoning counts toward it, set its maximum, `128000` |
-| `COMPACT_AT_TOKENS` | `150000` | Prompt token threshold that triggers context compaction (this sample sets `90000` for gpt-oss's 131,072-token window; raise it when you switch to a model with a larger one) |
-| `REASONING_EFFORT` | `max` or `high` | Reasoning level sent with each call. Defaults to `max` for Claude, GLM, GPT-6, and DeepSeek-V4, and `high` for the others. Set `xhigh` for Gemini 4 Neon, Gemini 4 Hydrogen, or Gemini Helium |
+| `indexer.py` | **A — Zero-Token Pre-Indexing** | Scans project folders before Turn 1 (`$0` tokens), flags `SUPERSEDED`/archive revisions, detects container libraries (`ifcopenshell`, `pymupdf`, `ezdxf`, `shapely`, etc.), extracts PDF metadata/callouts, and provides `search_pdf`. |
+| `vision_tools.py` | **B — Guided Active Vision** | Runs inside the **Serve container** (`Pillow` + `PyMuPDF`, `146 MiB` bundle) so `view_sheet` (`A1..D4` grid) and `zoom_region` (`300 DPI` ROI crop + PDF vector text) work on bare task containers. Enforces bounded LRU cache and vision budgets; auto-gates off for text-only models. |
+| `guardrails.py` | **C — Deterministic Guardrails** | `LoopDetector` caches/blocks repeated identical tool calls with a circuit breaker. `DeliverableGatekeeper` validates deliverables (ZIP/CSV/XLSX/PDF/DOCX integrity, Python syntax, IFC4 EXPRESS schema via `ifcopenshell.validate` or pure-Python STEP fallback) before allowing `done`. |
+| `serve.py` | **D — Adaptive Effort & Compaction** | Lowers `reasoning_effort` to `medium` on pure-lookup turns, escalates to `max`/`high` for coding/verification, compacts old tool results at `COMPACT_AT_TOKENS`, and bridges MCP tools over `taskbridge.py`. |
+| `submission.yaml` | Configuration | Declares `model_api: google-cloud/glm-5.2`, `/opt/harness/venv` build, entrypoint, and feature flags. |
 
-## Debugging on your host
+## Tech Stack
 
-To run `serve.py` directly on your host outside Docker:
+- **Serve container:** Python 3.12, `uv`, `openai==3.26.1`, `websockets==15.0.1`, `pillow>=11.0.0,<13.0.0`, `pymupdf>=1.25.0,<1.29.0`
+- **Orchestrator & proxy:** `google-research/ple`, `harbor==0.20.0`, `kit/model_proxy` (LiteLLM on GCP Vertex AI)
+- **Dataset:** `google/physical-engineerings-last-exam` (downloaded at eval time into `~/.cache/plebench/`; **never redistributed in this repository**)
 
+## 29/29 Public Dev Benchmark Results
+
+| Metric | `glm-5.2` v3 (`main`, text-only) | `gemma-4-26b` v4 (`0ea7a5a`, multimodal) |
+|---|---|---|
+| Tasks measured | **`29/29`** (`unmeasured: []`) | **`29/29`** (`unmeasured: []`) |
+| **Overall mean (29 tasks)** | **`0.246536`** (+78.6% vs `0.138` gate) | `0.060736` |
+| **12 pure-`checks` (no LLM judge)** | **`0.1489`** (+7.9% vs `0.138` gate) | `0.0174` |
+| **17 `rubric`/`checks-judge`** | `0.3154` *(dev judge: `glm-5.2` + `gpt-oss-120b` regrade)* | `0.0913` |
+| Total input tokens | `416.57M` | `57.16M` |
+| Prompt cache hit | **`90.6%`** (`377.46M`) | `9.7%` (`5.52M`) |
+| Total agent runtime | `28.23h` | `7.11h` (4.0× faster) |
+| Committed `artifacts/` | `141 MiB` (`624` files, `27/29 usable`) | *(kept separate, `--no-export`)* |
+
+> **Dev judge disclosure:** Local dev `rubric` and `checks-judge` tasks were graded with `JUDGE_MODEL=glm-5.2` (except `foundation-strategy`, re-graded with `JUDGE_MODEL=gpt-oss-120b` after `glm-5.2-judge` exhausted its 16k output limit on reasoning). Official Stage 2 grading uses Claude Opus 5.5; the 12 judge-free `checks` tasks (`0.1489`) serve as the unbiased anchor.
+
+### Discipline Breakdown (29 Dev Tasks)
+
+| Discipline | Tasks | `glm-5.2` v3 | `gemma-4-26b` v4 |
+|---|---:|---:|---:|
+| Structural | 4 | `0.1528` | `0.0107` |
+| Civil | 9 | `0.3156` | `0.0896` |
+| Electrical | 9 | `0.2471` | `0.0847` |
+| Mechanical | 7 | `0.2106` | `0.0214` |
+
+## Setup & Testing
+
+### 1. Local unit checks (no Docker required)
 ```bash
-python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-MODEL_BASE_URL=http://localhost:4000/v1 MODEL_API_KEY=$MODEL_PROXY_KEY MODEL_NAME=gpt-oss-120b PORT=8765 \
-    .venv/bin/python serve.py
+python3 -m py_compile serve.py indexer.py vision_tools.py guardrails.py taskbridge.py
 ```
 
-Then connect `eval/run.py` to it from the competition repository:
-
+### 2. Full evaluation on Linux (requires kernel `CONFIG_NFT_FIB_INET` for Harbor `no-network` mode)
 ```bash
-uv run python eval/run.py --url ws://127.0.0.1:8765 --name custom-openai --tasks data-center-site-model
+# Start Vertex AI LiteLLM proxy from google-research/ple (keep keys in gitignored local.env)
+set -a && source ~/ple/local.env && set +a
+~/ple/kit/model_proxy/start.sh &
+
+# Verify compliance, smoke test, MCP bridge, and artifacts/
+cd ~/ple
+uv run python -m kit check ../ple-visual-harness --env-file local.env
+
+# Run evaluation (use --no-export to avoid modifying artifacts/)
+uv run python eval/run.py ../ple-visual-harness --env-file local.env --trials 1 --no-export
+```
+
+### 3. Artifact validation
+```bash
+cd ~/ple
+uv run python -m kit artifacts ../ple-visual-harness
 ```

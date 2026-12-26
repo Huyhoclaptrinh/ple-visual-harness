@@ -1,0 +1,1 @@
+The geometry is in meters while placements are in mm. Let me fix the unit reconciliation.

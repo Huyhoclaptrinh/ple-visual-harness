@@ -1,0 +1,1 @@
+I have all the structure data. Let me render the key drainage sheets as images to verify inlet symbols and graphic callouts that text extraction may have missed, then build the full cross-check.

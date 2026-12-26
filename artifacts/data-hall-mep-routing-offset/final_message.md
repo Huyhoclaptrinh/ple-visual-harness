@@ -1,0 +1,1 @@
+Good progress - PDUs fixed to 4, racks 94, but 349 clashes remain (containment vs columns, drops vs racks/trays). I need to fix segment junctions to touch-not-overlap, fix containment positions, and fix CHW connectors to actually reach branches. Let me rewrite the service routing section comprehensively:

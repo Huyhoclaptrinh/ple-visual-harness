@@ -240,11 +240,20 @@ def _overlay_grid(img: Any, grid: str) -> Any:
 def _encode_image(img: Any) -> tuple[str, str, int]:
   """Encodes PIL image as 3-channel RGB base64 data URL (PNG, or JPEG fallback).
 
-  Note: Never pass optimize=True to Pillow's PNG encoder because it silently
-  down-converts monochrome RGB PDF renders to 1-channel grayscale (color type 0),
-  which Vertex AI Gemma 4 rejects with HTTP 400.
+  Two defenses for Vertex AI Gemma 4's strict RGB requirement:
+  1. Never pass optimize=True to Pillow's PNG encoder (it can collapse monochrome
+     RGB renders to 1-channel grayscale, color type 0).
+  2. Draw a 2px chromatic border on RGB images so Vertex AI never rejects pure
+     achromatic (R==G==B everywhere) crops from B&W PDFs as grayscale.
   """
-  rgb = img.convert("RGB")
+  from PIL import ImageDraw  # pylint: disable=g-import-not-at-top
+
+  rgb = img.convert("RGB").copy()
+  w, h = rgb.size
+  if w >= 2 and h >= 2:
+    ImageDraw.Draw(rgb).rectangle(
+        [(0, 0), (w - 1, h - 1)], outline=(30, 90, 210), width=2
+    )
   buf = io.BytesIO()
   rgb.save(buf, format="PNG", optimize=False)
   raw = buf.getvalue()
